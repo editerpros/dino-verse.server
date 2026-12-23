@@ -1,14 +1,32 @@
+require('dotenv').config();
 const express = require('express');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const cors = require('cors');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
 const { Server } = require('socket.io');
+const {
+  isSupabaseConfigured,
+  sanitizePublicPlayer,
+  verifySupabaseAccessToken,
+  findPlayerByUsernameLower,
+  findPlayerByGoogleId,
+  findPlayerById,
+  createPlayer,
+  createGooglePlayer,
+  updatePlayerUsername,
+  updatePlayerScoreAndProfile,
+  getPlayerRank,
+  getTopLeaderboard
+} = require('./supabaseClient');
 
 const app = express();
 const server = http.createServer(app);
 
 const PORT = process.env.PORT || 3000;
+const JWT_SECRET = process.env.JWT_SECRET || 'dino-verse-dev-jwt-secret-change-in-prod';
 
 // Allow itch.io embeds (*.itch.zone, *.hwcdn.net), localhost, and optional custom origin
 const ALLOWED_ORIGIN_PATTERNS = [
@@ -120,6 +138,217 @@ app.delete('/api/admin/events/:id', checkAdminAuth, (req, res) => {
   authorEvents = authorEvents.filter((e) => e.id !== id);
   saveAuthorEvents(authorEvents);
   return res.status(200).json({ deleted: id, events: authorEvents });
+});
+
+// === Supabase Auth & Verified Global Leaderboard ===
+const USERNAME_REGEX = /^[a-zA-Z0-9_]{3,16}$/;
+
+function signPlayerToken(player) {
+  return jwt.sign({ id: player.id, username: player.username }, JWT_SECRET, {
+    expiresIn: '30d'
+  });
+}
+
+function requireAuth(req, res, next) {
+  const auth = req.headers.authorization || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  if (!token) {
+    return res.status(401).json({ error: 'Missing authorization token' });
+  }
+  try {
+    req.user = jwt.verify(token, JWT_SECRET);
+    return next();
+  } catch {
+    return res.status(401).json({ error: 'Invalid or expired token' });
+  }
+}
+
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    const rawUser = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!USERNAME_REGEX.test(rawUser)) {
+      return res
+        .status(400)
+        .json({ error: 'Username must be 3-16 characters (letters, numbers, underscores).' });
+    }
+    if (password.length < 4) {
+      return res.status(400).json({ error: 'Password must be at least 4 characters.' });
+    }
+
+    const usernameLower = rawUser.toLowerCase();
+    const existing = await findPlayerByUsernameLower(usernameLower);
+    if (existing) {
+      return res.status(409).json({ error: 'Username already taken.' });
+    }
+
+    const passwordHash = await bcrypt.hash(password, 10);
+    const created = await createPlayer({
+      username: rawUser,
+      usernameLower,
+      passwordHash
+    });
+    const token = signPlayerToken(created);
+    return res.status(201).json({ token, player: sanitizePublicPlayer(created) });
+  } catch (err) {
+    console.error('Register error:', err);
+    return res.status(500).json({ error: 'Registration failed. Please try again.' });
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const rawUser = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!rawUser || !password) {
+      return res.status(400).json({ error: 'Username and password are required.' });
+    }
+
+    const player = await findPlayerByUsernameLower(rawUser.toLowerCase());
+    if (!player) {
+      return res.status(401).json({ error: 'Invalid username or password.' });
+    }
+    if (!player.password_hash) {
+      return res.status(401).json({ error: 'This account uses Google Sign-In.' });
+    }
+
+    const valid = await bcrypt.compare(password, player.password_hash);
+    if (!valid) {
+      return res.status(401).json({ error: 'Wrong password.' });
+    }
+
+    const token = signPlayerToken(player);
+    return res.status(200).json({ token, player: sanitizePublicPlayer(player) });
+  } catch (err) {
+    console.error('Login error:', err);
+    return res.status(500).json({ error: 'Login failed. Please try again.' });
+  }
+});
+
+app.post('/api/auth/google', async (req, res) => {
+  try {
+    const accessToken = typeof req.body?.access_token === 'string' ? req.body.access_token.trim() : '';
+    if (!accessToken) {
+      return res.status(400).json({ error: 'Missing Google access_token' });
+    }
+
+    const user = await verifySupabaseAccessToken(accessToken);
+    let player = await findPlayerByGoogleId(user.id);
+    let needsUsername = false;
+
+    if (!player) {
+      const rawName = (user.user_metadata?.full_name || user.email?.split('@')[0] || 'DinoPlayer')
+        .replace(/[^a-zA-Z0-9_]/g, '')
+        .slice(0, 11) || 'DinoPlayer';
+      const suffix = Math.floor(100 + Math.random() * 900);
+      const defaultName = `${rawName}_${suffix}`.slice(0, 16);
+      player = await createGooglePlayer({
+        username: defaultName,
+        usernameLower: defaultName.toLowerCase(),
+        googleId: user.id
+      });
+      needsUsername = true;
+    }
+
+    const token = signPlayerToken(player);
+    return res.status(200).json({ token, player: sanitizePublicPlayer(player), needsUsername });
+  } catch (err) {
+    console.error('Google auth error:', err);
+    return res.status(401).json({ error: err.message || 'Google authentication failed.' });
+  }
+});
+
+app.post('/api/auth/set-username', requireAuth, async (req, res) => {
+  try {
+    const rawUser = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    if (!USERNAME_REGEX.test(rawUser)) {
+      return res
+        .status(400)
+        .json({ error: 'Username must be 3-16 characters (letters, numbers, underscores).' });
+    }
+    const usernameLower = rawUser.toLowerCase();
+    const existing = await findPlayerByUsernameLower(usernameLower);
+    if (existing && existing.id !== req.user.id) {
+      return res.status(409).json({ error: 'Username already taken.' });
+    }
+
+    const updated = await updatePlayerUsername(req.user.id, {
+      username: rawUser,
+      usernameLower
+    });
+    if (!updated) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+    const token = signPlayerToken(updated);
+    return res.status(200).json({ token, player: sanitizePublicPlayer(updated) });
+  } catch (err) {
+    console.error('Set username error:', err);
+    return res.status(500).json({ error: 'Failed to update username.' });
+  }
+});
+
+app.get('/api/auth/me', requireAuth, async (req, res) => {
+  try {
+    const player = await findPlayerById(req.user.id);
+    if (!player) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+    const rank = await getPlayerRank(player.high_score || 0);
+    return res.status(200).json({ player: sanitizePublicPlayer(player), rank });
+  } catch (err) {
+    console.error('Auth me error:', err);
+    return res.status(500).json({ error: 'Failed to load profile' });
+  }
+});
+
+app.post('/api/leaderboard/submit', requireAuth, async (req, res) => {
+  try {
+    const player = await findPlayerById(req.user.id);
+    if (!player) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+
+    const { score, dinoLevel, equippedSkin, coins, profileData } = req.body || {};
+    const numScore = Number(score);
+    if (!Number.isFinite(numScore) || numScore < 0 || numScore > 500000) {
+      return res.status(400).json({ error: 'Invalid or impossible score' });
+    }
+
+    const nextHighScore = Math.max(player.high_score || 0, Math.floor(numScore));
+    const nextLevel = Math.max(player.dino_level || 1, Math.min(999, Number(dinoLevel) || 1));
+    const nextCoins = Math.max(0, Math.floor(Number(coins) ?? player.coins ?? 0));
+    const nextSkin =
+      typeof equippedSkin === 'string' && equippedSkin.trim()
+        ? equippedSkin.trim().slice(0, 32)
+        : player.equipped_skin || 'classic';
+    const nextProfile =
+      profileData && typeof profileData === 'object' ? profileData : player.profile_data || {};
+
+    const updated = await updatePlayerScoreAndProfile(player.id, {
+      highScore: nextHighScore,
+      dinoLevel: nextLevel,
+      equippedSkin: nextSkin,
+      coins: nextCoins,
+      profileData: nextProfile
+    });
+
+    const rank = await getPlayerRank(updated.high_score || 0);
+    return res.status(200).json({ high_score: updated.high_score, rank });
+  } catch (err) {
+    console.error('Leaderboard submit error:', err);
+    return res.status(500).json({ error: 'Failed to submit score' });
+  }
+});
+
+app.get('/api/leaderboard', async (_req, res) => {
+  try {
+    const entries = await getTopLeaderboard(50);
+    return res.status(200).json({ entries });
+  } catch (err) {
+    console.error('Leaderboard fetch error:', err);
+    return res.status(500).json({ error: 'Failed to fetch leaderboard' });
+  }
 });
 
 // === Global Leaderboards (Top 20 per category) ===
@@ -604,4 +833,9 @@ io.on('connection', (socket) => {
 
 server.listen(PORT, () => {
   console.log(`Dino-Verse server listening on port ${PORT}`);
+  console.log(
+    isSupabaseConfigured
+      ? '[Auth] Supabase connected'
+      : '[Auth] Missing SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY'
+  );
 });
