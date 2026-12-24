@@ -341,6 +341,47 @@ app.post('/api/leaderboard/submit', requireAuth, async (req, res) => {
   }
 });
 
+app.post('/api/profile/sync', requireAuth, async (req, res) => {
+  try {
+    const player = await findPlayerById(req.user.id);
+    if (!player) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+
+    const { highScore, dinoLevel, coins, equippedSkin, profileData } = req.body || {};
+    const numScore = Number(highScore);
+    const safeScore =
+      Number.isFinite(numScore) && numScore >= 0 && numScore <= 500000 ? Math.floor(numScore) : 0;
+
+    const nextHighScore = Math.max(player.high_score || 0, safeScore);
+    const nextLevel = Math.max(
+      player.dino_level || 1,
+      Math.min(999, Math.floor(Number(dinoLevel) || 1))
+    );
+    const nextCoins = Math.max(0, Math.min(9999999, Math.floor(Number(coins) ?? player.coins ?? 0)));
+    const nextSkin =
+      typeof equippedSkin === 'string' && equippedSkin.trim()
+        ? equippedSkin.trim().slice(0, 32)
+        : player.equipped_skin || 'classic';
+    const nextProfile =
+      profileData && typeof profileData === 'object' ? profileData : player.profile_data || {};
+
+    const updated = await updatePlayerScoreAndProfile(player.id, {
+      highScore: nextHighScore,
+      dinoLevel: nextLevel,
+      equippedSkin: nextSkin,
+      coins: nextCoins,
+      profileData: nextProfile
+    });
+
+    const rank = await getPlayerRank(updated.high_score || 0);
+    return res.status(200).json({ player: sanitizePublicPlayer(updated), rank });
+  } catch (err) {
+    console.error('Profile sync error:', err);
+    return res.status(500).json({ error: 'Failed to sync profile' });
+  }
+});
+
 app.get('/api/leaderboard', async (_req, res) => {
   try {
     const entries = await getTopLeaderboard(50);
